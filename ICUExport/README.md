@@ -29,7 +29,11 @@ swift run icu-export -i /path/to/ICU -s /path/to/swift-foundation-icu -o /output
 
 Each listed locale keeps its regional locales (`en` keeps `en_GB`) and its parent locales. Root and `en_US_POSIX` are always kept. A locale that isn't kept falls back like a locale with no data does today: to its parent if that is kept, otherwise to ICU's default locale. `--drop-break-dictionaries` also removes the break dictionaries of the languages that aren't listed.
 
-ICUExport writes the filter to `icu-data-filter.json` in the output directory. With `--locales`, remove the `build` directory in the ICU checkout first, since it may have been built with other locales.
+### Converter tables
+
+The data file keeps only the converter tables Foundation can open: 67 of ICU's 197. Foundation opens a converter only for a `String.Encoding`, and CoreFoundation and `String.Encoding.ianaName` map each encoding to one ICU converter name, so no encoding uses the other tables. If a table in the list is missing from the ICU checkout, for example because an ICU update renamed it, ICUExport stops with an error. `--keep-all-converters` keeps every table, for code that opens converters through `_FoundationICU` directly.
+
+ICUExport writes the filter to `icu-data-filter.json` in the output directory. Unless `--keep-all-converters` is used without `--locales`, remove the `build` directory in the ICU checkout first, since it may have been built with another filter.
 
 —
 ### Known Limitations

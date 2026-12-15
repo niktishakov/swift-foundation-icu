@@ -47,6 +47,9 @@ struct ICUExport : AsyncParsableCommand {
     @Flag(help: "With --locales, also removes the break dictionaries of the languages that aren't listed. Word breaking uses them for Chinese, Japanese, Thai, Lao, Khmer and Burmese text whatever the locale, so use this only when an app doesn't show such text.")
     var dropBreakDictionaries = false
 
+    @Flag(help: "Keeps every converter table in the data file. By default the data file keeps only the tables Foundation can open through String.Encoding.")
+    var keepAllConverters = false
+
     func validate() throws {
         if dropBreakDictionaries && locales == nil {
             throw ValidationError("--drop-break-dictionaries needs --locales.")
@@ -79,17 +82,18 @@ extension ICUExport {
     private func buildICUDataFile() async throws {
         print("[STEP ⏳]: Build ICU Data File")
         let buildDirectory = icuDirectory.appending("build")
+        let usesFilter = locales != nil || !keepAllConverters
         guard !FileManager.default.fileExists(atPath: buildDirectory.string) else {
-            // An existing build may have been made with other locales.
-            guard locales == nil else {
+            // An existing build may have been made with another filter.
+            guard !usesFilter else {
                 throw Error.existingBuild(buildDirectory)
             }
             print("[STEP ✅]: Found file")
             return
         }
         var environment = Environment.inherit
-        if let locales {
-            let filterFile = try writeDataFilter(locales: locales)
+        if usesFilter {
+            let filterFile = try writeDataFilter()
             environment = environment.updating(["ICU_DATA_FILTER_FILE": filterFile.string])
         }
         // Only the host build makes the data file. Setting CPPFLAGS here would replace the
@@ -109,24 +113,41 @@ extension ICUExport {
         print("[STEP ✅]: Build ICU Data File")
     }
 
-    /// Writes an ICU data filter file (ICU's `ICU_DATA_FILTER_FILE`) that keeps only `locales`.
-    private func writeDataFilter(locales: String) throws -> FilePath {
-        let localeList = locales.split(separator: ",").map {
-            $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "-", with: "_")
-        }.filter { !$0.isEmpty } + alwaysIncludedLocales
-        var filter: [String: Any] = [
-            "localeFilter": [
+    /// Writes an ICU data filter file (ICU's `ICU_DATA_FILTER_FILE`) that keeps only `locales`
+    /// and the converter tables Foundation can open.
+    private func writeDataFilter() throws -> FilePath {
+        var filter: [String: Any] = [:]
+        var featureFilters: [String: Any] = [:]
+        if !keepAllConverters {
+            // ICU's filter skips names that have no table, so a table renamed in an ICU update
+            // would be left out without an error.
+            let mappings = icuDirectory.appending("icu").appending("icu4c").appending("source")
+                .appending("data").appending("mappings")
+            let missingTables = foundationConverters.filter {
+                !FileManager.default.fileExists(atPath: mappings.appending("\($0).ucm").string)
+            }
+            guard missingTables.isEmpty else {
+                throw Error.missingConverterTables(missingTables)
+            }
+            featureFilters["conversion_mappings"] = ["includelist": foundationConverters]
+        }
+        if let locales {
+            let localeList = locales.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "-", with: "_")
+            }.filter { !$0.isEmpty } + alwaysIncludedLocales
+            filter["localeFilter"] = [
                 "filterType": "locale",
                 "includeChildren": true,
                 "includelist": localeList,
-            ],
-        ]
-        if dropBreakDictionaries {
-            let languages = Set(localeList.map { $0.split(separator: "_").first.map(String.init) ?? $0 })
-            let dictionaries = breakDictionaries.filter { !languages.isDisjoint(with: $0.value) }.keys.sorted()
-            filter["featureFilters"] = [
-                "brkitr_dictionaries": dictionaries.isEmpty ? "exclude" : ["includelist": dictionaries],
             ]
+            if dropBreakDictionaries {
+                let languages = Set(localeList.map { $0.split(separator: "_").first.map(String.init) ?? $0 })
+                let dictionaries = breakDictionaries.filter { !languages.isDisjoint(with: $0.value) }.keys.sorted()
+                featureFilters["brkitr_dictionaries"] = dictionaries.isEmpty ? "exclude" : ["includelist": dictionaries]
+            }
+        }
+        if !featureFilters.isEmpty {
+            filter["featureFilters"] = featureFilters
         }
         let data = try JSONSerialization.data(withJSONObject: filter, options: [.prettyPrinted, .sortedKeys])
         try FileManager.default.createDirectory(atPath: outputDirectory.string, withIntermediateDirectories: true)
@@ -645,6 +666,82 @@ private let timezoneFileNameTemplate = "icu_packaged_timezone_data.\(dataFileInd
 /// Locales the data file always keeps: Foundation uses `en_US_POSIX` for fixed formats.
 private let alwaysIncludedLocales = ["en_US_POSIX"]
 
+/// The converter tables (ICU's `mappings/*.ucm`) that Foundation can open. Foundation opens a
+/// converter only for a `String.Encoding`: CoreFoundation and `String.Encoding.ianaName` map the
+/// encoding to one ICU converter name. The list also has the tables those converters load: the
+/// ISO-2022 and HZ converters load other tables, and windows-936, windows-949, windows-950 and
+/// ibm-949 extend a base table. Converters that ICU computes without a table, like UTF-8 and
+/// ISO-8859-1, don't need one. When an ICU update renames a table, update its name here.
+private let foundationConverters = [
+    "cns-11643-1992",
+    "euc-jp-2007",
+    "euc-tw-2014",
+    "gb18030-2022",
+    "ibm-1089_P100-1995",
+    "ibm-1168_P100-2002",
+    "ibm-1363_P11B-1998",
+    "ibm-1373_P100-2002",
+    "ibm-1375_P100-2008",
+    "ibm-1383_P110-1999",
+    "ibm-1386_P100-2001",
+    "ibm-37_P100-1995",
+    "ibm-437_P100-1995",
+    "ibm-5012_P100-1999",
+    "ibm-5346_P100-1998",
+    "ibm-5347_P100-1998",
+    "ibm-5348_P100-1997",
+    "ibm-5349_P100-1998",
+    "ibm-5350_P100-1998",
+    "ibm-5354_P100-1998",
+    "ibm-5478_P100-1995",
+    "ibm-737_P100-1997",
+    "ibm-775_P100-1996",
+    "ibm-850_P100-1995",
+    "ibm-851_P100-1995",
+    "ibm-852_P100-1995",
+    "ibm-855_P100-1995",
+    "ibm-857_P100-1995",
+    "ibm-860_P100-1995",
+    "ibm-861_P100-1995",
+    "ibm-862_P100-1995",
+    "ibm-863_P100-1995",
+    "ibm-864_X110-1999",
+    "ibm-865_P100-1995",
+    "ibm-866_P100-1995",
+    "ibm-869_P100-1995",
+    "ibm-878_P100-1996",
+    "ibm-9005_X110-2007",
+    "ibm-912_P100-1995",
+    "ibm-913_P100-2000",
+    "ibm-914_P100-1995",
+    "ibm-915_P100-1995",
+    "ibm-920_P100-1995",
+    "ibm-921_P100-1995",
+    "ibm-923_P100-1998",
+    "ibm-943_P15A-2003",
+    "ibm-9447_P100-2002",
+    "ibm-9448_X100-2005",
+    "ibm-9449_P100-2002",
+    "ibm-949_P110-1999",
+    "ibm-949_P11A-1999",
+    "ibm-970_P110_P110-2006_U2",
+    "iso-8859_10-1998",
+    "iso-8859_11-2001",
+    "iso-8859_14-1998",
+    "iso-8859_16-2001",
+    "iso-ir-165",
+    "jisx-212",
+    "macos-0_2-10.2",
+    "macos-29-10.2",
+    "macos-35-10.2",
+    "macos-6_2-10.4",
+    "macos-7_3-10.2",
+    "windows-874-2000",
+    "windows-936-2000",
+    "windows-949-2000",
+    "windows-950-2000",
+]
+
 /// The break dictionaries in ICU's `brkitr` data and the languages that use them.
 private let breakDictionaries: [String: Set<String>] = [
     "burmesedict": ["my"],
@@ -662,6 +759,7 @@ extension ICUExport {
         case existingBuild(FilePath)
         case fileManagerFailed(String)
         case malformedFileContent(FilePath, String)
+        case missingConverterTables([String])
     }
 }
 
